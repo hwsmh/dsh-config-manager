@@ -1,0 +1,267 @@
+/**
+ * m-sync-transport：SyncTransport 抽象层。
+ * 纯类型 + 纯 helper，零副作用、零 fs —— 传输通道实现（git 等）由后续波次提供。
+ * 与核心引擎同原则：只依赖 src/schema/types.ts 的纯类型，不 import 任何 DSH 运行时包。
+ */
+import type { EncryptionInfo, FileSectionSecretManifestEntry, Manifest, SectionData, SectionId } from '../schema/types.ts';
+/** manifest 摘要：快照列表展示 / 变更判断所需的轻量来源信息 */
+export interface ManifestSummary {
+    schemaVersion: number;
+    dshVersion: string;
+    platform: string;
+    /** 快照包含的分区（按 manifest.sections 中为 true 的键） */
+    sectionIds: SectionId[];
+    containsSecrets: boolean;
+    /** 快照是否加密（sections 为 EncryptedSections 密文载荷）；缺省 false（旧快照兼容） */
+    encrypted?: boolean;
+    /** 产生该快照的同步通道（git / webdav；供同步历史展示触发来源；旧快照缺省 undefined） */
+    transport?: string;
+    /**
+     * 导出机的 DSH home（$DSH_HOME；issue #45 跨机基础路径重定基）。
+     *
+     * 为什么同步通道必须透传它：从另一台机器拉取时，工作区 path 与会话日志首帧 cwd 里
+     * 的**源机**前缀不会被改写成目标机 home → 会话落到目标机不存在的 cwd 下，而 DSH
+     * 按 realpath(cwd) 判定工作区归属，用户看到的是「同步成功、对话一条都不显示」。
+     * 导入向导早有这条重定基（analyzer.rebaseMapping），同步侧此前缺这一段。
+     * 缺省 undefined = 旧快照 / 未记录（不猜，行为与改造前一致）。
+     */
+    sourceHome?: string;
+    /**
+     * P1-5：累积的**会话删除墓碑**（会话单元 id）。
+     *
+     * 随每份快照一起走：拉取侧据此把命中的会话从「将要导入的载荷」里剔除，
+     * 使旧快照无法复活已删除的对话。缺省 = 旧快照（无墓碑信息，行为与改造前一致）。
+     */
+    deletedSessions?: string[];
+    /**
+     * 产生该快照的**设备身份**（同步历史展示「哪台机器推的」）。
+     *
+     * deviceId 是本机首次同步时生成并持久化在 `sync-state.json` 的随机 id（稳定标识，
+     * 换主机名也不变）；deviceName 是人类可读名（缺省取主机名）。
+     * 缺省 undefined = 旧快照 / 未记录（不猜，行为与改造前一致）。
+     */
+    deviceId?: string;
+    deviceName?: string;
+    /**
+     * issue #168：源机在文件类分区里**被脱敏 / 被整文件排除**的凭据条目（只有路径 + 动作 + 原因码，绝不含值）。
+     *
+     * 为什么必须随快照走：目标机看到的是「文件没了 / 空了」，与「源机本来就没有这个文件」在字节上完全一样。
+     * 只有这份清单能把两者分开 —— 它是**解释性事实**，不参与任何写盘决策。
+     *
+     * 缺省 undefined 有三种来源，语义一律是**未知**（绝不等于「没脱敏」）：
+     * ① 旧快照（本字段出现前推的）；② 加密快照（契约明令不写：manifest 是明文，
+     *    列出文件名本身就等于泄露「哪些文件带凭据」）；③ 读到的形状不认识。
+     */
+    fileSectionRedactions?: FileSectionSecretManifestEntry[];
+}
+/** 快照元信息：list() 条目 / upload() 返回值 */
+export interface SyncSnapshotMeta {
+    id: string;
+    createdAt: string;
+    /** 各分区内容 hash（sectionId → hashSection 结果），用于变更检测。
+     *  加密快照的 sections 为密文载荷，不参与明文 hash 比较 → 空对象。 */
+    sections: Partial<Record<SectionId, string>>;
+    manifest: ManifestSummary;
+}
+/** 加密快照的 sections 载荷：整个明文 sections 对象序列化后整体加密（AES-256-GCM）。 */
+export interface EncryptedSections {
+    encrypted: {
+        /** 加密参数（salt/iv/authTag base64；与 security/encryption.ts 的 EncryptionInfo 对齐） */
+        info: EncryptionInfo;
+        /** base64：带 DSC1 头的密文（明文 = 序列化的 sections Record） */
+        data: string;
+    };
+}
+/**
+ * 加密快照的凭据载荷（issue #38）：`$DSH_HOME/.credentials.yaml` 原文整体加密。
+ *
+ * 为什么不放进 sections：`credentialsStatus`/`secrets` 是结构性拒绝分区
+ * （SyncEngine.FORBIDDEN_SECTIONS 断言），凭据值必须走 sections 之外的独立载荷。
+ * 只在 `includeSecrets=true`（由引擎强制 `encrypt=true`）的快照上出现，
+ * 因此**永远**与 sections 一样是密文，明文既不落盘也不进 manifest。
+ */
+export interface EncryptedCredentials {
+    /** 加密参数（salt/iv/authTag base64；与 security/encryption.ts 的 EncryptionInfo 对齐） */
+    info: EncryptionInfo;
+    /** base64：带 DSC1 头的密文（明文 = .credentials.yaml 原文） */
+    data: string;
+}
+/** 快照载荷：upload() 入参 / download() 返回 */
+export interface SyncSnapshot {
+    id: string;
+    createdAt: string;
+    manifest: ManifestSummary;
+    /** JSON 分区数据 + 文件类分区（FilesSection）；加密快照为 EncryptedSections 密文载荷 */
+    sections: Partial<Record<SectionId, SectionData>> | EncryptedSections;
+    /** 加密凭据载荷（仅 includeSecrets=true 的加密快照携带；缺省 = 不含任何凭据值） */
+    credentials?: EncryptedCredentials;
+}
+/**
+ * 远端快照传输通道契约。
+ * 实现约定：同 id 重复 upload 视为覆盖（幂等友好）；download 对不存在的 id 必须抛错。
+ */
+/**
+ * 连通性探针结果（issue：落地 cloud-sync 借鉴项 ②）。
+ *
+ * 探针是**只读、零副作用**的自检：验证凭据、目标容器可达、以及（webdav）目标目录
+ * 是否存在。失败**必须抛 SyncTransportError**（带 kind/status），由调用方按统一错误面
+ * 渲染 —— 本类型只描述成功时的自述信息。
+ */
+export interface SyncProbeResult {
+    /** 人类可读的一句话结论（已本地化；可直接展示） */
+    message: string;
+    /** 可执行的下一步提示（如「region 应为 cn-hangzhou」）；无则省略 */
+    hint?: string;
+    /** 探测到的远端快照数量（读得到索引时给出；读不到则省略，绝不猜 0） */
+    snapshotCount?: number;
+    /** 本次探测顺带创建的目标目录层级（webdav 首连自建；无则为空数组） */
+    createdCollections?: string[];
+}
+/**
+ * 写出/删除路径的**条件写**失败判定（两条通道共用的唯一实现处）：
+ *  - 412 Precondition Failed 恒算（If-Match / If-None-Match 的语义）；
+ *  - 409 只在**本次确实带了条件写头**时才算 —— S3 兼容端点用 409 表达「对象已存在 / 冲突」，
+ *    而 WebDAV 的 409（如 MKCOL 缺父目录）与无条件的 409 另有含义，绝不能吞成并发冲突。
+ *
+ * 判定通过后仍须按通道报文细分：OSS 的 409 还可能表示 FileImmutable（桶被保护），
+ * 那必须如实报错而不是谎称「别的设备改过索引」（见 s3-transport 的 conditionalFailure）。
+ */
+export declare function isPreconditionFailedStatus(status: number, opts?: {
+    guarded?: boolean;
+}): boolean;
+export interface SyncTransport {
+    readonly type: string;
+    /** 列出远端已有快照（按 createdAt 升序） */
+    list(): Promise<SyncSnapshotMeta[]>;
+    /** 上传快照，返回其元信息（含各分区 hash） */
+    upload(snapshot: SyncSnapshot): Promise<SyncSnapshotMeta>;
+    /** 下载快照完整载荷 */
+    download(id: string): Promise<SyncSnapshot>;
+    /** 删除远端快照（不存在视为成功） */
+    delete(id: string): Promise<void>;
+    /**
+     * 连通性探针（只读自检；可选实现 —— git 通道按 fast-forward 语义自证，不实现即视为不支持）。
+     *
+     * 约定：**不写任何快照数据**（webdav 允许幂等 MKCOL 补齐目标目录，这是唯一被允许的写副作用，
+     * 因为「远端目录不存在」正是它要修的故障）；凭据/权限/容器问题一律抛 SyncTransportError。
+     */
+    probe?(): Promise<SyncProbeResult>;
+}
+/** 传输层错误分类：上层（同步引擎 / 调度器 / 宿主）可按 kind / retryable 分流，不必解析 message。
+ *  - network：连接层故障（DNS / 连接重置 / 网络不可达）—— 瞬时，可重试；
+ *  - timeout：命令 / 请求超时 —— 瞬时，可重试；
+ *  - server：5xx 与 429（限流）—— 瞬时，可重试；
+ *  - auth：认证 / 授权失败 —— 重试无意义；
+ *  - notfound：远端实体不存在 —— 重试无意义；
+ *  - conflict：并发 / 非快进 / 锁冲突 —— 需人工决策；
+ *  - config：**本机配置缺失**（如 git 没配 user.name/user.email 导致 commit exit 128）——
+ *    重试无意义、但**本机一步就能修好**，且不代表环境进入半写状态；上层据此收窄处置
+ *    （标记为 localOnly，不升全局 SAFE MODE，见 core/external-failure.ts）；
+ *  - client：其它 4xx（请求本身有问题）—— 重试无意义；
+ *  - protocol：响应或载荷不符合契约（解析失败、目录缺 manifest、重定向超限）；
+ *  - unknown：无法归类（宁可当不可重试）。 */
+export type SyncTransportErrorKind = 'network' | 'timeout' | 'server' | 'auth' | 'config' | 'notfound' | 'conflict' | 'client' | 'protocol' | 'unknown';
+export interface SyncTransportErrorOptions {
+    kind?: SyncTransportErrorKind;
+    /** 显式覆盖由 kind 推导出的默认可重试性（一般不需要） */
+    retryable?: boolean;
+    /** HTTP 状态码（webdav 通道；git 通道无） */
+    status?: number;
+    cause?: unknown;
+    /**
+     * 稳定的**机器可判定**错误码（可选）。
+     *
+     * 为什么不用 message 判：文案会随语言与措辞变，路由/UI 需要的是「这是哪一种情况」。
+     * 当前唯一使用点 = `probe-unsupported`（该通道没实现连通性自检 ⇒ 这是**能力边界**，不是故障，
+     * 界面必须按中性提示渲染而不是红色「操作失败」）。
+     */
+    code?: string;
+}
+/**
+ * 同步通道**统一错误基类**。GitTransportError / WebDavTransportError 都继承它，
+ * 于是上层可以 `err instanceof SyncTransportError` 拿到 kind / retryable / status，
+ * 而不是只能 `err instanceof Error ? err.message : String(err)` 读字符串。
+ */
+export declare class SyncTransportError extends Error {
+    readonly kind: SyncTransportErrorKind;
+    readonly retryable: boolean;
+    readonly status: number | undefined;
+    readonly code: string | undefined;
+    constructor(message: string, opts?: SyncTransportErrorOptions);
+}
+/** 是否为同步传输层错误（跨通道统一判定） */
+export declare function isSyncTransportError(err: unknown): err is SyncTransportError;
+/** 该通道**不提供**连通性自检（能力边界，不是故障）：路由/UI 据此改用中性提示。 */
+export declare const PROBE_UNSUPPORTED_CODE = "probe-unsupported";
+export declare function isProbeUnsupported(err: unknown): boolean;
+/** 是否值得重试：只有带可重试分类的传输层错误才重试；未知错误一律不重试。 */
+export declare function isRetryableTransportError(err: unknown): boolean;
+/** 有限次指数退避重试参数（两条通道共用；宿主可经 transport options.retry 覆盖） */
+export interface SyncRetryOptions {
+    /** 总尝试次数（含首次）；<= 1 视为不重试。缺省 3。 */
+    attempts?: number;
+    /** 首次退避（指数：base、2*base、4*base…）毫秒；缺省 250 */
+    baseDelayMs?: number;
+    /** 单次退避上限毫秒；缺省 2000 */
+    maxDelayMs?: number;
+    /** 可注入 sleep（测试用，避免真实等待） */
+    sleep?: (ms: number) => Promise<void>;
+    /** 每次重试前的观测回调（抛错不影响主流程） */
+    onRetry?: (info: {
+        attempt: number;
+        delayMs: number;
+        error: unknown;
+    }) => void;
+}
+/** 重试缺省值 */
+export declare const DEFAULT_SYNC_RETRY: {
+    attempts: number;
+    baseDelayMs: number;
+    maxDelayMs: number;
+};
+/**
+ * 有限次指数退避重试。**调用约定：只包在幂等操作上**（读：list / download / GET）。
+ *  - 只对 isRetryableTransportError 判定为可重试的错误重试；其它错误（含任何非传输层错误）立即上抛；
+ *  - 重试耗尽 → 上抛**最后一次**的错误对象，kind / retryable 分类原样保留，供上层分流；
+ *  - 写操作（upload / delete）**禁止**使用：webdav 的「PUT 快照 + PUT index」之间失败会留孤儿文件，
+ *    git 的 push 有远端副作用。
+ */
+export declare function withSyncRetry<T>(fn: () => Promise<T>, opts?: SyncRetryOptions): Promise<T>;
+/**
+ * 两条同步通道**共用的默认超时**（不再各自硬编码 60s / 120s）。
+ * 取原两条通道中的较大者（webdav 120s）：统一只能放宽不能收紧，否则原本 120s 够大的快照上传会被判超时。
+ * 需要不同值时由宿主经 transport 的 options.timeoutMs 注入。
+ */
+export declare const DEFAULT_SYNC_TIMEOUT_MS = 120000;
+/** HTTP 状态码 → 错误分类：429 / 5xx 可重试，401/403/404/409/423 与其它 4xx 不重试。 */
+export declare function classifyHttpStatus(status: number): {
+    kind: SyncTransportErrorKind;
+    retryable: boolean;
+    status: number;
+};
+/**
+ * 网络层错误**文本** → 错误分类（git 的 stderr 与 webdav 的 request 异常共用同一口径）。
+ * 判定顺序有讲究：git 会把真实原因包进 `unable to access ... :` 这类宽泛措辞，因此先判具体原因
+ * （超时 / 连接层 / 5xx / 鉴权 / 404 / 冲突），最后才把宽泛包装词当作网络故障。
+ */
+export declare function classifyNetworkErrorText(text: string): {
+    kind: SyncTransportErrorKind;
+    retryable: boolean;
+};
+/** 由快照计算元信息：sections hash 记录 + manifest 摘要透传。
+ *  加密快照（sections 为密文载荷）→ sections hash 记录为空（密文无法与本地明文比较）。 */
+export declare function computeSnapshotMeta(snapshot: SyncSnapshot): SyncSnapshotMeta;
+/** 判定远端索引条目与本地快照「内容相同」（快照级跳过判定，供 webdav 通道增量上传用）：
+ *  仅比较各分区内容 hash（sections 全等），不比较 createdAt / manifest 摘要
+ *  （同 id 重复上传但内容未变 → 视为幂等覆盖，无需重新 PUT 载荷）。
+ *  - 本地 sections 为空对象（加密快照：密文无法与远端明文 hash 比较）→ 返回 false，
+ *    「无法比较」必须照常上传，绝不跳过；
+ *  - 键集合与每个键的 hash 值全部相等 → true；否则 false。
+ */
+export declare function sectionsEqual(remote: SyncSnapshotMeta, local: SyncSnapshotMeta): boolean;
+/** 判定是否为加密凭据载荷（duck-typing：含 info 对象 + 非空 data 字符串）。 */
+export declare function isEncryptedCredentials(v: unknown): v is EncryptedCredentials;
+/** 判定 sections 是否为加密密文载荷（duck-typing：含 encrypted.info + encrypted.data 字符串）。 */
+export declare function isEncryptedSections(sections: unknown): sections is EncryptedSections;
+/** 从导出 Manifest 提取摘要 */
+export declare function manifestSummaryFrom(manifest: Manifest): ManifestSummary;

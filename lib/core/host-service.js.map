@@ -1,0 +1,1 @@
+{"version":3,"file":"host-service.js","sourceRoot":"","sources":["../../src/core/host-service.ts"],"names":[],"mappings":"AAAA;;;;;;GAMG;AAOH,MAAM,UAAU,WAAW,CAAI,GAAkB,EAAE,WAAmB;IACpE,MAAM,SAAS,GAAG,GAAG,CAAC,GAAG,CAAC,WAAW,CAAC,CAAC;IACvC,OAAO,SAAS,KAAK,IAAI,IAAI,OAAO,SAAS,KAAK,QAAQ,CAAC,CAAC,CAAC,SAAS,CAAC,CAAC,CAAE,SAAe,CAAC;AAC5F,CAAC"}

@@ -1,0 +1,759 @@
+/**
+ * 第三方插件「数据目录」来源注册表（pluginData / pluginAssets 两个分区的唯一知识源）。
+ *
+ * 为什么需要它：DSH 插件的数据目录不由宿主统一提供（2026-10-14 核对 dsh-config-manager /
+ * dsh-mnemon / dsh-better-sidebar 的 package.json，均无任何「数据目录」声明字段），而现实里它们
+ * 散落在 ~/.dsh-<name>/、~/.<name>/、~/.dsh/<name>/ 三种形态 —— 既有的 pluginFiles 分区只认
+ * 「相对 ~/.dsh 根的白名单文件」，够不到其中任何一类。
+ *
+ * 本模块只做五件事，全部是纯函数 / 静态数据（不 import 任何 node 内置模块；只有
+ * dshHomeRelOfOsHomeRel 用 process.platform 决定大小写口径）：
+ *  ① 冻结来源与「区域（area）」的形状，区域必须声明 root（相对 OS home 还是 $DSH_HOME）；
+ *  ② 内置已取证来源（每条如实标注取证强度，与 src/foreign/types.ts 的 ForeignEvidenceKind 同款纪律）；
+ *  ③ root 感知的身份编码/解码（areaKey / encodeRootRef / splitRootRef）；
+ *  ④ 「路径 → 区域」的最长前缀匹配（root 必须相等）与 dsh.dataDirs 自述声明的解析；
+ *  ⑤ 内置区域已覆盖路径上的声明重叠消解，以及「只报告、不收录」的 cache 挖洞。
+ *
+ * 四条不变量：
+ *  - 不猜：路径一律来自插件自己的 README 明示位置或本机实测；不确定的来源宁可不收。
+ *  - 缓存永不收录：role === 'cache' 的区域只用于报告（「我知道它在那儿，但不带」），绝不进包 ——
+ *    缓存是可再生产物，带出去只会撑爆包体。
+ *  - 环境变量覆盖即跳过且不读值：区域被环境变量覆盖时，绝不去读那个变量指向的目录（目标机的
+ *    同名变量可能指向完全不同的盘符，按 home 相对路径写进包，换机后就落到「看起来对」的错误位置）。
+ *  - 前缀与洞一律按完整路径段判定：`bot/x` 不能命中 `botx/x`，`bot/cache` 不能命中 `bot/cache.bak`。
+ */
+import type { SectionId } from '../schema/types.ts';
+/** `dsh.dataDirs` 协议版本（与 DSH 软件版本解耦；未声明时默认按 1 解释）。 */
+export declare const DATA_DIRS_PROTOCOL_VERSION = 1;
+/** 统一机器可读诊断结构（跨运行时、离线校验器与 `dcm doctor` 同口径）。 */
+export interface DataDirDiagnostic {
+    readonly code: string;
+    readonly severity: 'error' | 'warning' | 'info';
+    readonly packageName?: string;
+    readonly areaId?: string;
+    readonly field?: string;
+    readonly message: string;
+}
+/** 第三方插件数据分区（两个：配置类与资产类） */
+export type PluginDataSection = Extract<SectionId, 'pluginData' | 'pluginAssets'>;
+/**
+ * 区域角色 —— 决定它进哪个分区（与冻结的 `dsh.dataDirs` v1 契约三角色一致）：
+ *  - config：配置与轻量状态（进 pluginData，用户显式勾选该分区或具体区域时带走）；
+ *  - assets：大体积用户数据（上传的壁纸、本地数据库；进 pluginAssets）；
+ *  - cache：可再生产物，两个分区都不进，只出现在报告里。
+ */
+export type PluginDataRole = 'config' | 'assets' | 'cache';
+/** 是否随包带走（与 role 正交：cache 也能选 take，config 也能选 skip） */
+export type PluginDataBackup = 'take' | 'skip';
+/**
+ * `resolve`：让 DSH 去读插件自己的配置文件，用里面某个键的值决定目录位置。
+ *
+ * `from` 相对**主目录**（与 `path` 同一基准），允许 `~` 开头 —— 配置文件通常在区域**之外**
+ * （常见是父目录里的 `config.json`），所以不能按「相对本区域的根」解释，否则会解析成
+ * `<区域>/<配置文件的 home 相对路径>` 这种一定读不到的位置。
+ * 与 `path` 的差别：`path` 里写 `~` 判非法，`from` 只允许 `~` 作为首段（`~/.x/config.json`）。
+ *
+ * 内核只保存声明、**不读文件**：读盘、大小上限、普通文件判定与失败回退都在适配器里做，
+ * registry 保持纯函数（同一条声明在任何机器上解析出的结构相同）。
+ */
+export interface PluginDataResolve {
+    /** 配置文件路径，相对主目录；允许 `~/` 开头 */
+    readonly from: string;
+    /** 配置文件里的顶层键名（不解析嵌套键） */
+    readonly key: string;
+}
+/**
+ * 区域所在的根：
+ *  - osHome：系统主目录（HostContext.osHomeDir / homeFs，现有内置来源都在这里）；
+ *  - dshHome：$DSH_HOME（ctx.fs 已 confinement 在此）。
+ *
+ * 必须显式声明、不给缺省值：同一个 relPath 在两个根下是两个完全不同的物理目录
+ * （`~/.dsh/bot` 与 `$DSH_HOME/bot`），缺省会让身份与最长前缀匹配同时串根。
+ */
+/**
+ * 区域落在哪一套根上。
+ *
+ * `absolute` 只由声明产生（`allowOutsideHome: true` 且 `env`/`resolve` 解析出主目录外的绝对
+ * 路径），内置来源永远是前两种。它的 `relPath` 存的是**规范化的绝对路径**（盘符形态 `D:/x`、
+ * POSIX 形态 `home/other/x` 不带前导 `/`），只由 `normalizeAbsolutePath` 校验 —— 与 home 相对
+ * 路径基准不同，混用会算出两个身份，所以一律经 root 分支处理，不做隐式回退。
+ */
+export type PluginDataRoot = 'osHome' | 'dshHome' | 'absolute';
+/** 取证强度（字段必填：未取证的来源不可能被悄悄列出来） */
+export type PluginDataEvidence = 
+/** 本机实测：目录确实存在，且据此实现 */
+'measured'
+/** 有可复现取证方式：夹具 + 单测端到端跑同一份布局 */
+ | 'fixture'
+/** 只有插件自己的文档（README 明示的位置/环境变量） */
+ | 'documented';
+/** 一个数据区域：home 相对 POSIX 路径（文件或目录同形，按磁盘实际形态判定） */
+export interface PluginDataArea {
+    /** 本区域相对哪个 home 根（必填；同名路径在两个根下是两个区域） */
+    readonly root: PluginDataRoot;
+    readonly relPath: string;
+    readonly role: PluginDataRole;
+    /**
+     * 声明方给的**显示名**（如「壁纸设置」「用户上传」）。只影响界面文案，绝不进单元 id、
+     * 不参与冲突判定、不落进包 —— 身份永远只有 `root + relPath`。
+     */
+    /** 界面语言可切换：内置来源给字典键（adapter 侧解析成当前语言），绝不把中文写进内核。 */
+    readonly labelKey?: string;
+    /** 声明方给的显示名（package.json 里的字面量或按语言键映射的多语言对象，如 `{ zh, en }`）。 */
+    readonly label?: PluginDataAreaLabel;
+    /**
+     * 最终身份（进单元 id）：作者手写的 `id`，或由父派生的 `<父身份>/<相对段>`。
+     *
+     * 手写时形状 `[a-z0-9][a-z0-9._-]{0,39}`、同一来源内唯一；派生值**可以含 `/`**，
+     * 因此不要拿它过 `normalizeAreaId`。既没手写、也没有父 ⇒ 回退到 `root + relPath`（改名即换身份）。
+     * 只用于界面与勾选，**绝不进包、不参与冲突判定**。
+     */
+    readonly areaId?: string;
+    /** 作者手写的 id（`areaId` 可能是派生值；唯一性与报告只认这个）。 */
+    readonly declaredId?: string;
+    /** 父区域在同一 `source.areas` 数组中的下标（前序展开恒满足 `parentIndex < index`）；本区域的 `relPath` 已按父相对解析成完整路径。 */
+    readonly parentIndex?: number;
+    /** 当存在 `parentIndex` 时保留声明里的相对子段，便于父区域被 `env`/`resolve` 搬移后重新推导子路径。 */
+    readonly parentRelPath?: string;
+    /** 让 DSH 读插件自己的配置决定实际位置；解析失败退回 `relPath`。 */
+    readonly resolve?: PluginDataResolve;
+    /**
+     * 允许 `resolve`/`env` 把位置解析到主目录之外（只认严格 `true`；必须同时有最终身份）。
+     *
+     * 用途是「数据确实在另一个盘」（媒体库、外置盘）。没写它时主目录外的解析结果被丢弃 ——
+     * 一条写错的声明不该让备份去读 `C:/Windows` 或别人的主目录。
+     */
+    readonly allowOutsideHome?: boolean;
+    /**
+     * 是否随包带走（与 `role` 正交）：
+     *  - take：收录（缺省；`role === 'cache'` 时缺省 skip）；
+     *  - skip：不收录，但保留声明 —— 与 exclude 的区别是它描述「整块数据的性质」而不是子路径。
+     */
+    readonly backup?: PluginDataBackup;
+    /** 只收这些**区域相对**子路径（POSIX 前缀）；缺省整棵。用于「一个大目录里只有一两个子目录要带」。 */
+    readonly includeRel?: readonly string[];
+    /** 声明方要求「必须有」：目标不存在时给出告警，而不是静默略过。 */
+    readonly required?: boolean;
+    /**
+     * 会整体搬走本区域的环境变量名（任一存在即跳过本区域并报码）。
+     *
+     * 必须把「祖先区域的环境变量」也列进来：wallpaper-engine 的 DSH_WE_DATA_DIR 搬走的是整个
+     * ~/.dsh-wallpaper-engine，只列 DSH_WE_UPLOAD_DIR 会让 uploads 在数据目录已被搬走时仍被当成
+     * 「默认位置」去读（读到空目录 → 用户以为「没有上传的壁纸」）。
+     */
+    readonly envOverrides?: readonly string[];
+    /** 仅目录区域：永不收集的**区域相对**子路径（POSIX 前缀），如 cache / bin */
+    readonly excludeRel?: readonly string[];
+    /**
+     * 由**父区域自动追加**的扣除项（区域相对；v1 固定协议语义，不可关闭）。
+     *
+     * 与 `excludeRel` 分开记：`excludeRel` 只放作者写的东西（声明台账比对读它，掺进派生值会被
+     * 当成「声明变了」），`deductedRel` 放「这块已经归子区域了」。
+     */
+    readonly deductedRel?: readonly string[];
+    /**
+     * 声明里写的原始路径（只在 `resolve` 把位置搬到别处时才有值）。
+     *
+     * 数据身份必须锚在**声明**上，不能锚在 `relPath` 上：`resolve` 每轮按插件自己的配置重解析，
+     * 路径一变 `relPath` 就变，身份跟着变 ⇒ 用户勾选丢失（`V3-A-01` 的根）。所以派生身份读这个。
+     */
+    readonly declaredRelPath?: string;
+}
+/** 一个第三方插件来源 */
+export interface PluginDataSource {
+    /** 稳定机器 id（进单元 id 与报告；不随文案变化） */
+    readonly id: string;
+    /** 该来源对应的 npm 包名（自述声明的去重键） */
+    readonly packages: readonly string[];
+    readonly evidence: PluginDataEvidence;
+    readonly areas: readonly PluginDataArea[];
+}
+/**
+ * 内置来源 —— 只放已取证的。
+ *
+ * 收录口径（2026-10-14 调研：按 GitHub star + npm 周下载量排序后逐一核对）：
+ *  - 有自有数据目录（不在 DSH 三个核心存储里，也不在 profile 树里）；
+ *  - 目录里不含凭据（~/.commandcode/auth.json、~/.dsh/agy-accounts 这类命中即整来源不收录 ——
+ *    文件类分区的内容不进 SecretScanner 的剥离路径，带出去就是明文）；
+ *  - 位置由插件自己的 README 明示，或本机实测。
+ *
+ * 未收录但确实有数据目录的插件（如实登记，避免「没列出来 = 不存在」的误读）：
+ *  - dsh-better-sidebar（4175 star）：状态全在 DSH settings/storages，已被既有分区覆盖；
+ *  - @mars-sea/dsh-commandcode-provider（389 star）：~/.commandcode/ 含 auth.json（凭据）；
+ *  - dsh-agy-link（111 star）：~/.dsh/agy-accounts 为账号池（凭据）。
+ *  - dsh-ops：~/.fastctx/ 是已移除的 FastCtx 后台组件留下的遗留态，当前 dsh-ops 从不读写它
+ *    （README 只说「不删」，没有任何读写路径）⇒ 2026-11-30 按 A 方案整条移除，不留「后台采集一个
+ *    永远不会更新的目录」。若将来该插件重新启用 FastCtx，重新按实测加回。
+ *
+ * root 的历史：2026-11-29 之前所有内置区域都隐含「相对 OS home」；引入 root 后逐条显式标注
+ * osHome，新增的 dshHome 来源（DSH 自身 storages、ds-bot、C 预留根）才与它们区分开。
+ */
+export declare const BUILTIN_PLUGIN_DATA_SOURCES: readonly PluginDataSource[];
+/** 角色 → 分区（cache 不属于任何分区） */
+export declare function sectionOfRole(role: PluginDataRole): PluginDataSection | null;
+/** 区域是否随包带走：显式 `backup` 优先，否则 cache 一律 skip、其余 take */
+export declare function areaBackup(area: PluginDataArea): PluginDataBackup;
+/**
+ * 区域最终落到哪个分区（null = 不进包）。
+ *
+ * 这是 `role` 与 `backup` 的唯一合流点：
+ *  - `effectiveBackup = explicitBackup ?? (role === 'cache' ? 'skip' : 'take')`；
+ *  - `skip` 一律不进包；`cache` 显式写 `backup: 'take'` 时按资源进 `pluginAssets`。
+ */
+export declare function areaSection(area: PluginDataArea): PluginDataSection | null;
+/** 该分区要收集的区域清单（保序：来源顺序 → 区域内顺序；父子所有权扣除为 v1 固定语义，不可关闭） */
+export declare function areasForSection(sources: readonly PluginDataSource[], section: PluginDataSection): readonly PluginDataEntryRef[];
+/** 区域条目（`areasForSection` 的产出形态；与 adapter 的 `PluginDataEntry` 同形） */
+export interface PluginDataEntryRef {
+    readonly source: PluginDataSource;
+    readonly area: PluginDataArea;
+}
+/**
+ * 父子扣除：每个子区域从**祖先区域**的收集面里减掉（v1 固定协议语义，不可关闭）。
+ *
+ * 规则：
+ *  - 无论子区域是 `config`、`assets`、`cache` 还是 `backup: "skip"`，都必须从其父/祖先区域扣除；
+ *  - 对自述声明来源（`declared:*`），只沿嵌套 `children` 展开建立的 `parentIndex` 链扣除（无父子关系的
+ *    嵌套路径属非父子重叠，交由 P0-3 冲突检测安全跳过，不猜父子）；
+ *  - 若子区域自带 `env`/`resolve` 并已脱离父目录或跨根，因 `relPath` 不再落在父内，自然不扣除；
+ *  - 对内置/预留来源，沿同一来源内同 `root` 的严格子路径扣除；
+ *  - 只沿 `root + 路径段` 判定：`~/.x` 与 `$DSH_HOME/x` 是两个物理目录，扣不得。
+ */
+export declare function parentDeductions(sources: readonly PluginDataSource[]): Map<PluginDataArea, readonly string[]>;
+/**
+ * `(root, rel)` 到底归哪个区域 —— 父子扣除与「同一文件不得重复进包」的判定核心。
+ *
+ * 口径（`V3-D-01` 推荐方案）：**最长前缀**优先；区域自身的 `excludeRel` 命中即不算候选
+ * （作者明确说过「这块不属于我」）；同长度时按声明顺序**后到者优先**。
+ *
+ * 同长度的两个前缀同时命中同一个 rel，只可能是**同一个路径串被声明了不止一次**：
+ *  - 同一来源里重复写两遍 ⇒ 后到者优先（确定性的，不走「谁先谁赢」这种无法复现的顺序）；
+ *  - 两个来源都要同一路径 ⇒ **抛错**。这不是能靠排序消解的重复，而是「这份数据到底归谁」没有
+ *    答案：静默挑一个会让同一个物理目录在两台机器上落进不同分区。契约 `INV-V3-1` 要求
+ *    「同一 ref 在同一分区内恰好一个 owner」，所以让它以测试失败暴露，绝不在收集期猜。
+ */
+export declare function ownerOfRef(root: PluginDataRoot, rel: string, entries: readonly PluginDataEntryRef[]): PluginDataEntryRef | null;
+/**
+ * home 相对路径归一化 + 安全判定。
+ *
+ * 只接受 POSIX 相对路径：拒绝绝对路径（含 Windows 盘符写法 C:/x）、..、反斜杠、空段、
+ * 以 / 结尾、含 NUL 的值。
+ *
+ * `~` 段同样拒绝（含 `~`、`~/x`、`a/~/b`）：本函数产出「相对 home 的路径」，而写 `~/.x` 的
+ * 声明意图是家目录，拼出来的却是 `<home>/~/.x` —— 静默收错位置比直接判非法更糟。只有整段
+ * 恰好是 `~` 才拒，`~backup` 这类合法目录名照常通过。
+ *
+ * 返回 null = 调用方必须报错/跳过，绝不「尽力而为」地拼一个路径出来。
+ */
+export declare function normalizeHomeRel(value: unknown): string | null;
+/**
+ * 声明字段（`dsh.dataDirs[].path` / `include` / `exclude`）专用严格相对路径归一化（P1-01）。
+ *
+ * 与 `normalizeHomeRel` 的唯一差异：严格拒绝反斜杠 `\`，与 JSON Schema Draft 2020-12
+ * (`RelativeHomePath` / `AreaPattern`) 及协议 §2.1 / §5.1(5) 保持三端完全一致。
+ */
+export declare function normalizeDeclaredRel(value: unknown): string | null;
+/**
+ * `resolve.from` 的校验：相对主目录，且只允许 `~` 作为**首段**。
+ *
+ * 与 `normalizeHomeRel` 的差别只有这一处：`path` 里 `~` 一律非法，而配置文件常在主目录下的
+ * 固定位置（`~/.dsh-wallpaper-engine/config.json`），作者会自然写 `~`。
+ * 裸 `~`、中间的 `~` 段仍然拒绝 —— 那不是文件路径。
+ */
+export declare function normalizeResolveFrom(value: unknown): string | null;
+/**
+ * 存储形态的绝对路径 → 当前平台可传给 `node:fs` / `path.resolve` 的绝对路径。
+ *
+ * Windows 盘符形态（`D:/GameData/media`）直接返回；POSIX 存储形态（`mnt/data/media`，不含前导 `/`）
+ * 补回前导 `/`（`/mnt/data/media`）；非法形态返回 null。
+ */
+export declare function storedAbsoluteToOsPath(stored: string): string | null;
+/** `resolve` 读插件配置文件的字节上限（v2 §4.10：超过就不读，回落到 `path`） */
+export declare const MAX_RESOLVE_CONFIG_BYTES: number;
+/**
+ * 绝对路径是否落在禁区（或与主目录重叠）。
+ *
+ * `homeAbs` 给定时额外要求「不得等于主目录、不得是主目录的祖先」：绝对路径区域本就只表达
+ * 主目录之外，若解析结果又落回主目录里，说明声明与机器状态矛盾，按禁区处理并报码。
+ */
+export declare function isForbiddenAbsolutePath(abs: string, homeAbs?: string, platform?: string): boolean;
+/**
+ * `resolve` 的结果落位（v2 §4.10 / §4.12 / §5.6 的实现口径）。
+ *
+ * 只做纯计算：**不读文件**，配置文件里的值由适配器读好后传进来。`fallback` 表示「值不成立，
+ * 位置按声明的 `path` 走」（正常回落）；`not-allowed` / `forbidden` **不是**回落：它们是「这个位置
+ * 不被授权」，适配器侧本轮必须**零收集**并保留告警（`F1-01`，见 `applyPosition`）：
+ *  - `fallback`：值空/缺失/不是合法路径 —— 声明里的 `path` 本来就是默认，属正常回落；
+ *  - `not-allowed`：解析到主目录之外，但该区域没写 `allowOutsideHome: true`；
+ *  - `forbidden`：越界且命中了系统目录/主目录重叠的禁区（v2 §5.6）。
+ *
+ * 为什么两者必须分开：旧实现把 `not-allowed` 也当回落，于是用户看到一条「未授权」却照样把默认
+ * 位置的数据带进包 —— 到目标机上它会落到默认位置，恢复结果比「没恢复」更难解释。
+ *
+ * 主目录内的绝对路径会转成 home 相对（仍走 `osHome` 根）：同一台机器上同一个目录不该因为
+ * 作者写的是绝对路径而多出一个身份，否则 unit id 会随机器变化。
+ */
+export interface ResolvedAreaPosition {
+    readonly root: PluginDataRoot;
+    readonly relPath: string;
+    readonly disposition: 'resolved' | 'fallback' | 'not-allowed' | 'forbidden';
+}
+export declare function resolveAreaPosition(area: PluginDataArea, value: string | null, homeAbs: string, platform?: string): ResolvedAreaPosition;
+/**
+ * 单元 id 里的 root 前缀：dshHome 用 `@$`，osHome 不加前缀。
+ *
+ * 例：`areaKey('osHome','bot') === 'bot'`，`areaKey('dshHome','bot') === '@$bot'`。
+ * rel 必须已经是 normalizeHomeRel 的结果（逐字相等）：编码函数不做「顺手修一下」，
+ * 否则同一个物理目录会算出两个身份。非法输入返回 null。
+ */
+export declare function areaKey(root: PluginDataRoot, rel: string): string | null;
+/**
+ * 区域的数据身份（`V3-A-01`）—— 与物理路径解耦的那一半。
+ *
+ * 四个概念从这一版起分开，别再互相代用：
+ *  - **物理路径** `PhysicalLocation`：`root + relPath`，`resolve`/`env` 每轮都可能改；
+ *  - **数据身份** `DataIdentity`：`id:<pkg>/<areaId>`，跨路径变化保持同一串；
+ *  - **选择键** `selectionKey`：`<section>:<identity|回退路径键>`，用户在界面上勾的那个；
+ *  - **区域 id** `areaId`：作者手写的那个（`declaredId`），派生的不算作者意图。
+ *
+ * 为什么派生身份要锚在**声明路径**上：`resolve` 让路径搬家时 `relPath` 会变，若身份从它派生，
+ * 路径一变勾选就丢（契约 §2.4 承诺的恰恰相反）。
+ */
+export interface DataIdentity {
+    /** 身份串：`id:<pkg>/<areaId>`（pkg 对内置来源是来源 id） */
+    readonly key: string;
+    /** 命名空间：声明来源是 npm 包名，内置来源是来源 id */
+    readonly packageName: string;
+    readonly areaId: string;
+    /** 是不是由路径派生（作者没写 `id`）；阶段一自动补，阶段二要求作者显式写 */
+    readonly derived: boolean;
+}
+/** 身份的命名空间：声明来源 → 包名（`pluginData` 是所有插件共享的 section，必须靠它区分） */
+export declare function packageNamespaceOf(source: PluginDataSource): string;
+/** 派生 `areaId`：取声明路径的末段并按 `areaId` 字符集归一（`.mnemon/data` → `data`） */
+export declare function derivedAreaId(relPath: string): string;
+/** 单区域的基础身份（同一包内撞名由 `buildIdentityTable` 消歧，见该函数） */
+export declare function identityOf(source: PluginDataSource, area: PluginDataArea): DataIdentity;
+/** 旧形态的路径键：改了身份之后仍要能被认出来（别名表用它把旧勾选接回来） */
+export declare function identityAliasesOf(area: PluginDataArea): readonly string[];
+/** 一个区域的身份记录：身份 + 物理位置 + 旧键别名（选择键映射的唯一输入） */
+export interface IdentityRecord {
+    readonly identity: DataIdentity;
+    readonly sourceId: string;
+    readonly root: PluginDataRoot;
+    readonly relPath: string;
+    /** 旧形态的选择键（不含 section 前缀）；顺序：声明路径在前，当前路径在后 */
+    readonly aliases: readonly string[];
+}
+export interface IdentityTable {
+    readonly records: readonly IdentityRecord[];
+    /** 身份串 → 记录 */
+    readonly byIdentity: ReadonlyMap<string, IdentityRecord>;
+    /** 旧键（别名）→ 身份串 */
+    readonly byAlias: ReadonlyMap<string, string>;
+    /** 同一包里派生 id 撞名、被迫退回「整串路径」形态的那些区域（报告要能解释） */
+    readonly collisions: readonly IdentityRecord[];
+}
+/**
+ * 全来源身份表（`V3-A-01` 的映射表）。
+ *
+ * 撞名消歧：同一命名空间里两个区域派生出同一个 `areaId`（`.pkg/x/data` 与 `.pkg/y/data`）
+ * 时，**后到者**退回「整串路径归一」形态，而不是随机挑一个 —— 身份必须确定性，否则同一台机器
+ * 两次解析出来的选择键不一样，勾选会自己漂。
+ */
+export declare function buildIdentityTable(sources: readonly PluginDataSource[]): IdentityTable;
+/**
+ * 包内 ref 的编码：dshHome 用 `@$/`，osHome 不加前缀。
+ *
+ * 与 areaKey 分开是因为两种载体形状不同（单元 id 是 `<section>:<key>`，包内 ref 是
+ * `<rel>` / `@$/rel`）；两者共用同一份 root 语义，编解码必须互逆。
+ */
+export declare function encodeRootRef(root: PluginDataRoot, rel: string): string | null;
+/**
+ * 包内 ref 的解码：`@$/rel` → dshHome，其余合法 home 相对路径 → osHome。
+ *
+ * 明确拒绝（返回 null，不剥前缀猜根）：
+ *  - 非字符串 / 空串 / 含反斜杠（编码形态只有 POSIX）；
+ *  - 以 `@$` 开头但不是 `@$/rel` 的任何形状（裸 `@$`、`@$foo`、`@$$x`）——
+ *    `@$` 是 dshHome 的保留前缀，绝不回退成 osHome 路径，避免与 dshHome 身份碰撞；
+ *  - `@$/` 后为空、`..`、`.`、空段、绝对路径等 normalizeHomeRel 拒绝的形状。
+ */
+export declare function splitRootRef(ref: unknown): {
+    root: PluginDataRoot;
+    rel: string;
+} | null;
+/**
+ * `env` 环境变量路径的规范化与等价比较（P1-1）。
+ *
+ * 规则：
+ *  1. 去首尾空白；空串返回 `empty`（视为未设置）；
+ *  2. 拒绝含 NUL、UNC（`\\server\share` / `//server/share`）、盘符相对（`D:folder`）、
+ *     `..` / `.` 段、空段（`a//b`）、裸 `~` 或中间 `~` 段 ⇒ 返回 `invalid`（绝不允许路径逃逸）；
+ *  3. 反斜杠统一折为 `/`，去掉尾斜杠；
+ *  4. `~/` 按 `baseDir` 展开；相对路径按 `baseDir`（`osHome` 或 `$DSH_HOME`）展开；
+ *  5. 绝对路径盘符统一大写，按目标平台大小写语义比较是否等价于默认路径（Windows 折小写，POSIX 严格区分大小写）。
+ */
+export type NormalizedEnvPath = {
+    readonly kind: 'empty';
+} | {
+    readonly kind: 'invalid';
+    readonly reason: string;
+} | {
+    readonly kind: 'ok';
+    readonly expanded: string;
+    readonly sameAsDefault: boolean;
+};
+export declare function normalizeEnvPath(rawValue: string | undefined, baseDir: string, defaultRelPath: string, platform?: string): NormalizedEnvPath;
+/**
+ * 非父子区域路径重叠检测（P0-3，跨全部分区 config/assets/cache）。
+ *
+ * 规则：
+ *  - 同一自述声明来源内有合法 `parent` 链的父子区域（以及内置/预留来源内同源嵌套）不属于冲突；
+ *  - 其余任意两区域（无论是否同分区）若规范化路径相同、或一方严格嵌套在另一方内，均判冲突；
+ *  - 冲突双方**全部**安全跳过并产出诊断，绝不自行挑选一方覆盖另一方。
+ */
+export interface NonParentOverlapConflict {
+    readonly sourceId: string;
+    readonly pkg: string;
+    readonly area: PluginDataArea;
+    readonly otherSourceId: string;
+    readonly otherPath: string;
+    readonly reason: 'same-path' | 'unlinked-nesting' | 'realpath-overlap' | 'realpath-unverifiable';
+}
+export declare function detectNonParentOverlaps(sources: readonly PluginDataSource[], resolveRealPath?: (area: PluginDataArea) => {
+    ok: true;
+    real: string | null;
+} | {
+    ok: false;
+    reason: string;
+}): {
+    readonly conflicts: readonly NonParentOverlapConflict[];
+    readonly conflictAreas: ReadonlySet<PluginDataArea>;
+};
+/**
+ * dshHome 相对 OS home 的前缀（规划术语：`dshHomePrefixInOsHome`）。
+ *
+ * 只认同一个目录边界：`C:/Users/x` 与 `C:/Users/x/.dsh` → `.dsh`；`C:/Users/x2/.dsh` → null。
+ * dshHome 不在 OS home 内、或任一参数缺失 → null（调用方据此判定「不是 A 声明场景」）。
+ * 两者相等（dshHome === osHome）→ 空串（合法前缀：声明路径就是 dshHome 相对路径）。
+ * Windows 形态路径按大小写不敏感比较（NTFS），返回的后缀保留 dshHomeDir 的原始大小写。
+ */
+export declare function dshHomePrefixInOsHome(osHomeDir: string | undefined, dshHomeDir: string): string | null;
+/**
+ * 把「OS home 相对路径」换算成「dshHome 相对路径」：`('.dsh', '.dsh/bot')` → `'bot'`。
+ *
+ * 前缀必须按完整路径段匹配：`.dshx/bot` 不命中 `.dsh` → null。
+ * rel 等于前缀 → 空串（dshHome 根本身）。prefix 为 null（未知）→ null；prefix 为空串
+ * （两个根重合）→ rel 原样返回。Windows 下按大小写不敏感比较（NTFS）。
+ * rel 必须已经归一化：本函数只做换算，不替调用方修路径。
+ */
+export declare function dshHomeRelOfOsHomeRel(prefix: string | null, rel: string): string | null;
+/** 一个 cache 洞：某个 root 下的 home 相对路径（文件或目录），其本身与整棵子树都不收录 */
+export interface PluginDataCacheHole {
+    readonly root: PluginDataRoot;
+    readonly rel: string;
+}
+/**
+ * 收集所有 cache 区域的洞（只报告、不收录）。
+ *
+ * 内置来源里的 cache 区域与自述声明里的 cache 区域都算：只要区域角色是 cache，它的
+ * relPath 与整棵子树就必须在收集侧被挖掉（否则「配置区域在前、cache 文件在后」的遍历顺序
+ * 会把缓存悄悄带进包）。按 root + rel 去重，保持来源顺序。
+ */
+export declare function cacheHolesOf(sources: readonly PluginDataSource[]): PluginDataCacheHole[];
+/**
+ * rel 是否落在某个 cache 洞里（root 必须相等，按完整路径段判定）。
+ *
+ * `bot/chat-index.sqlite` 命中洞 `bot/chat-index.sqlite`；`bot/chat-index.sqlite.bak`
+ * 与 `botx/chat-index.sqlite` 都不命中。rel 先归一化，非法路径一律不命中。
+ */
+export declare function isUnderCacheHole(root: PluginDataRoot, rel: string, holes: readonly PluginDataCacheHole[]): boolean;
+/**
+ * 目录区域的排除判定（issue：**excludeRel 是区域相对路径，rel 是 home 相对路径**）。
+ *
+ * 必须先把 rel 折成区域相对再比：`excludeRel: ['uploads']` 配 `.dsh-wallpaper-engine` 区域时，
+ * 真正的判别对象是 `uploads/a.mp4`（区域相对），不是 `.dsh-wallpaper-engine/uploads/a.mp4`（home 相对）——
+ * 直接拿 home 相对路径去 startsWith，排除项永远不命中，缓存与大资产会悄悄跟着配置分区一起进包。
+ */
+export declare function isExcludedRel(area: PluginDataArea, rel: string): boolean;
+/** 作者手写的 `excludeRel` 是否命中（不含父子扣除 —— 报告要把两者分开数） */
+export declare function isExcludedByDeclaration(area: PluginDataArea, rel: string): boolean;
+/** 父子扣除（`V3-D-01` 派生的 `deductedRel`）是否命中 —— 「这块已经归子区域了」 */
+export declare function isDeductedRel(area: PluginDataArea, rel: string): boolean;
+/**
+ * 区域相对路径模式匹配（`include` 与 `exclude` 共用同一套规则）：
+ *  1. 不含通配符的普通名称：按区域根下的相对路径精确匹配（目录命中自身及子树，不命中 `nested/diag`）；
+ *  2. 不含 `/` 且包含通配符（如 `*.log`）：按文件名在任意层级匹配；
+ *  3. 包含 `/` 的模式（如 `diag/**`、`diag/*`）：按区域根下的相对路径匹配；
+ *  4. `*` 不跨越 `/`，`**` 跨越任意层级（含 0 层，作为完整路径段时命中目录自身及其子树）。
+ */
+export declare function matchesAreaPatterns(patterns: readonly string[], inner: string): boolean;
+/** rel 是否属于该区域（文件区域 = 精确相等；目录区域 = 精确相等或前缀） */
+export declare function relInArea(area: PluginDataArea, rel: string): boolean;
+/**
+ * 路径 → 区域（最长前缀优先，root 必须相等）。
+ *
+ * 为什么必须最长优先：.dsh-wallpaper-engine 与 .dsh-wallpaper-engine/uploads 同时是区域，
+ * 短前缀先匹配会把上传的壁纸算进「配置」分区（用户取消勾选大资产也照样带走几百 MB）。
+ *
+ * 为什么必须带 root：`~/.dsh/bot` 与 `$DSH_HOME/bot` 的 relPath 都叫 `bot`，只按字符串匹配会
+ * 把两个物理目录当成同一个区域（双 root 同名）。三参签名是正式契约；两参重载等价于
+ * `root='osHome'`，仅为旧调用点保留。
+ */
+export declare function areaOfPath(entries: readonly {
+    source: PluginDataSource;
+    area: PluginDataArea;
+}[], root: PluginDataRoot, rel: string): {
+    source: PluginDataSource;
+    area: PluginDataArea;
+} | null;
+export declare function areaOfPath(entries: readonly {
+    source: PluginDataSource;
+    area: PluginDataArea;
+}[], rel: string): {
+    source: PluginDataSource;
+    area: PluginDataArea;
+} | null;
+/** 被内置区域挡掉的声明区域（报告与诊断用：含所属 root 与命中的内置来源） */
+export interface PluginDataShadow {
+    readonly pkg: string;
+    readonly path: string;
+    readonly root: PluginDataRoot;
+    readonly shadowedBy: {
+        readonly sourceId: string;
+        readonly root: PluginDataRoot;
+        readonly relPath: string;
+    };
+}
+/** 重叠消解结果：保留下来的声明来源 / 整条被挡掉的来源 / 逐区域命中明细 */
+export interface PluginDataOverlapResult {
+    readonly kept: PluginDataSource[];
+    readonly dropped: PluginDataSource[];
+    readonly shadowed: PluginDataShadow[];
+}
+/** 来源类别：内置 / 插件自述声明 / 主目录外绝对路径 */
+export type CoverageClass = 'builtin' | 'declared' | 'absolute';
+/** 一组覆盖集：osHome 与 dshHome 必须分开（同名路径是两个物理目录） */
+export interface CoverageSet {
+    readonly osHome: readonly string[];
+    readonly dshHome: readonly string[];
+    readonly absolute: readonly string[];
+}
+/** 三分组覆盖集：内置 / 声明 / absolute，各自独立（这一层只做归类，不做优先级） */
+export interface OwnerCoverage {
+    readonly builtin: CoverageSet;
+    readonly declared: CoverageSet;
+    readonly absolute: CoverageSet;
+}
+/** 区域属于哪一类：绝对路径优先（它可能来自任何来源），其余按来源是否自述 */
+export declare function coverageClassOf(source: PluginDataSource, area: PluginDataArea): CoverageClass;
+/**
+ * 覆盖集三分组（`P1-2`）。
+ *
+ * 与旧的 `builtinCoverage` 的差别：那个只回答「内置挡住了哪些声明」，把「声明之间也互相
+ * 重叠」「absolute 区域既可能来自内置也可能来自声明」两种情况丢在了视野外。这里先按类别把
+ * 覆盖面摊平，优先级由 `convergeOwners` 单独决定 —— 归类与裁决分开，报告才能解释「谁盖了谁」。
+ *
+ * 只收「可收集角色」（cache 不产生覆盖）：cache 是「知道但不带」，不得挡住别人对同一路径的声明。
+ */
+export declare function ownerCoverage(sources: readonly PluginDataSource[]): OwnerCoverage;
+/** 一条被收敛掉的区域（报告用：谁被谁盖了，不静默挑一个） */
+export interface OwnerConvergenceDrop {
+    readonly sourceId: string;
+    readonly pkg: string;
+    readonly root: PluginDataRoot;
+    readonly relPath: string;
+    readonly class: CoverageClass;
+    /** 胜出者的来源 id（报告必须点名，用户才知道数据去了哪） */
+    readonly claimedBy: string;
+}
+/** 收敛结果：存活来源 / 整条消失的来源 / 逐区域明细 */
+export interface OwnerConvergenceResult {
+    readonly kept: PluginDataSource[];
+    readonly dropped: PluginDataSource[];
+    readonly drops: readonly OwnerConvergenceDrop[];
+}
+/**
+ * 全来源 owner 收敛（`P1-2` / P1-1）。
+ *
+ * 规则：同一 `root + relPath` 只留一个来源，先按 `COVERAGE_PRECEDENCE` 裁决（内置 > 声明 > absolute），
+ * 同类别内按 `source.id` 升序（码点字典序）确定性裁决，**绝不依赖对象/数组遍历顺序**。
+ * **每一次丢都产出一条 `OwnerConvergenceDrop`**，点名胜出者 —— 计划要求「双 owner 可解释」，
+ * 静默挑一个会让同一份数据在两台机器上进不同分区，且用户看不到它去哪了。
+ *
+ * 注意：`ownerOfRef` 遇到跨来源同路径会抛错（那是收集期的最后一道保险）。收敛器负责在
+ * **收集之前**把这种重复消解掉，两者配合而不是互相替代。
+ */
+export declare function convergeOwners(sources: readonly PluginDataSource[]): OwnerConvergenceResult;
+/**
+ * 内置区域已覆盖路径上的声明消解（计划 §3.1 D2a）。
+ *
+ * 规则：同一物理目录不得被两个来源同时认领 —— 内置已覆盖的路径上，用户声明的区域丢弃并
+ * 记一条 shadow；只有「可收集角色」（sectionOfRole !== null）的内置区域产生覆盖，内置
+ * cache 不挡声明。声明相对 OS home 时，若 `prefix` 已知（dshHome 在 OS home 内的相对前缀），
+ * 先换算到 dshHome 再比；换算不命中（`.dshx/...`、段边界外）就保留，绝不按字符串前缀猜。
+ *
+ * 返回值采用「kept / dropped / shadowed」三态：
+ *  - kept：至少还有一个区域存活的声明来源（areas 已剥掉被挡区域）；
+ *  - dropped：所有区域都被挡掉、整条不再出现的声明来源；
+ *  - shadowed：逐区域的命中明细（pkg = 首个包名，path = 用户声明的原始 relPath）。
+ * 声明区域覆盖内置区域的反向情况（例如声明整个 `.dsh`）不在本函数拆分范围 —— 计划只要求
+ * 处理「内置已覆盖路径上的声明」，拆子树需要新的采集语义，留给后续步骤。
+ */
+export declare function resolveDeclaredOverlaps(builtin: readonly PluginDataSource[], declared: readonly PluginDataSource[], prefix?: string | null): PluginDataOverlapResult;
+/**
+ * C 类（第三方插件自带、落在 `$DSH_HOME/plugin-data/<pkg>/` 下）的预留根来源。
+ *
+ * 形状固定为三段：`plugin-data/<pkg>` 是 config（并排除 assets/cache 子树）、
+ * `.../assets` 是 assets、`.../cache` 是 cache（只报告不收录）。包名必须是合法 npm 名
+ * （小写、可带 @scope/），非法包名直接丢弃 —— 包名要拼进磁盘路径，`..`、反斜杠与绝对
+ * 路径形态一律不猜。同名包按首次出现去重。
+ */
+/**
+ * dshHome 根下被内置来源认领的顶层目录名（S3：extras 让位的静态依据）。
+ *
+ * 纯函数、只看内置来源表：动态声明的区域要等扫描后才知，不能进这条静态判据。
+ */
+/** C 方案的预留根（DSH home 下的顶层目录名）：pluginData 的区域族，不是任何插件的数据目录 */
+export declare const RESERVED_PLUGIN_DATA_ROOT = "plugin-data";
+/**
+ * extras 必须让位的 `$DSH_HOME` 顶层段。
+ *
+ * `prefix` 是本机「OS home → $DSH_HOME」的相对前缀（`dshHomePrefixInOsHome` 的结果）：
+ * 传了就**同时**把 osHome 区域换算进 dshHome 命名空间 —— 当 `$DSH_HOME` 落在系统家目录
+ * 里面时（默认 `~/.dsh` 就是），`.dsh/xxx` 与 `xxx` 指的是同一块数据；只认 dshHome 区域
+ * 会让 pluginData 收 `xxx`、extras 又收一遍 `.dsh/xxx`（审计 AU-4 的双收）。
+ * 缺省 null = 不换算（静态清单口径，供源码级守卫与本机无关的场景用）。
+ */
+export declare function claimedDshHomeTopLevels(sources?: readonly PluginDataSource[], prefix?: string | null): string[];
+/** 预留根清单的读取上限（超过即停并报码：目录可能被其它进程灌满，遍历成本不受控） */
+export declare const RESERVED_ROOT_MAX_ENTRIES = 1000;
+/**
+ * 声明区域规模软上限（P2-11 / F4-16，由 `node scripts/bench-area-scale.mjs` 实测定值）：
+ * 压测 parseDeclaredAreas + convergeOwners + parentDeductions + areasForSection：
+ *   10 areas   → P50 0.08ms / P99 0.67ms
+ *   50 areas   → P50 0.35ms / P99 0.93ms
+ *   100 areas  → P50 0.65ms / P99 0.81ms
+ *   200 areas  → P50 2.23ms / P99 2.33ms
+ *   500 areas  → P50 17.83ms / P99 23.42ms
+ *   1000 areas → P50 65.72ms / P99 68.89ms（越过 50ms 交互预算拐点）
+ * 据此把单包上限设 100（P99 < 1ms）、跨包总上限设 500（P99 < 25ms），超限截断并告警。
+ */
+export declare const MAX_DECLARED_AREAS_PER_PACKAGE = 100;
+export declare const MAX_TOTAL_DECLARED_AREAS = 500;
+/** 嵌套 `children` 的最大深度（顶层区域为 1，防止恶意深层嵌套） */
+export declare const MAX_DECLARED_NESTING_DEPTH = 5;
+export declare function reservedRootSources(packageNames: readonly string[]): PluginDataSource[];
+/** 自述声明里被丢弃的一条区域（path 仅用于报告，可能是非字符串的原值） */
+export interface PluginDataDroppedArea {
+    readonly path: string;
+    /**
+     * not-an-object：条目不是对象；reserved-prefix：path 以 dshHome 保留前缀 `@$` 开头；
+     * invalid-path：路径形状非法；invalid-id：声明了 id 但形状非法；
+     * duplicate-id：同一来源内 id 重复（保留先出现的）；
+     * invalid-children：`children` 不是非空数组；
+     * max-depth-exceeded：`children` 嵌套深度超过 MAX_DECLARED_NESTING_DEPTH；
+     * child-excluded-by-parent：父级静态字面 `exclude` 直接覆盖了子区域 `path`；
+     * id-required：`allowOutsideHome: true` 却没有最终身份
+     */
+    readonly reason: 'not-an-object' | 'reserved-prefix' | 'invalid-path' | 'invalid-id' | 'duplicate-id' | 'invalid-children' | 'max-depth-exceeded' | 'child-excluded-by-parent' | 'id-required' | 'unsupported-protocol-version' | 'invalid-data-dirs';
+}
+/**
+ * 声明条目合法的 12 个契约字段名（`P1-10` 未知键差集；与 `docs/contracts/plugin-data-declaration.md` 同口径）。
+ */
+export declare const KNOWN_DECLARED_AREA_KEYS: ReadonlySet<string>;
+/**
+ * 声明里「写了但不会生效」的**单项 / 字段**（`include` / `exclude` 里的非法路径、`env` 里的非字符串、
+ * `role` / `backup` / `required` / `label` / `resolve` / `allowOutsideHome` 非法值、或未知键）。
+ *
+ * 为什么不能进 `dropped`：区域本身仍然有效，只是少了或降级了某条规则。把它们混进 dropped 会让调用方
+ * 报成「这条区域被丢弃」，反而误导作者去删区域。但也不能静默兜底/忽略 —— 写错必须有可见线索。
+ */
+export interface PluginDataDeclaredWarning {
+    /** 所在区域的 relPath（定位用，不是原值） */
+    readonly path: string;
+    /**
+     * `include`/`exclude`/`env`：单项非法或非数组，区域保留、该项丢弃；
+     * `resolve`/`allowOutsideHome`/`role`/`backup`/`required`/`label`：字段级非法，区域保留、按缺省处理；
+     * `unknownKey`：声明对象里出现未知键（拼错字段名等），value 记录原键名。
+     */
+    readonly field: 'include' | 'exclude' | 'env' | 'resolve' | 'allowOutsideHome' | 'role' | 'backup' | 'required' | 'label' | 'unknownKey';
+    /** 原值，只用于报告（`describeDeclaredPath` 的结果，或未知键名） */
+    readonly value: string;
+}
+/** 逐区域解析结果：areas 是合法区域（与 source.areas 同一数组），source 全非法时为 null */
+export interface ParsedDeclaredAreas {
+    readonly source: PluginDataSource | null;
+    readonly areas: readonly PluginDataArea[];
+    readonly dropped: readonly PluginDataDroppedArea[];
+    /** 写了但不生效的单项（见 {@link PluginDataDeclaredWarning}）；区域仍保留 */
+    readonly warnings: readonly PluginDataDeclaredWarning[];
+    /** 因超过单项上限而被截断未展开的告警条数（绝不静默截断） */
+    readonly warningsOverflow: number;
+    /** P2-11：超过 MAX_DECLARED_AREAS_PER_PACKAGE 被截断的条目数（绝不静默丢弃） */
+    readonly areasTruncated: number;
+}
+/** 声明方显示名：支持单字符串或按 DSH 语言键（`zh` / `en` 及 BCP-47 标签）映射的多语言对象。 */
+export type PluginDataAreaLabel = string | Readonly<Record<string, string>>;
+/**
+ * 归一化声明方的显示名：**只影响文案**，所以形状不合就当成「没写」—— 不丢区域、不猜修正。
+ * 支持两种形态：
+ *  1. 单字符串：1–40 字符非空、不含控制字符；
+ *  2. 多语言对象（如 `{ "zh": "上传素材", "en": "Uploads" }`）：1–20 个合法语言键，每个值为 1–40 字符非空无控制字符字符串。
+ */
+export declare function normalizeAreaLabel(value: unknown): PluginDataAreaLabel | undefined;
+/**
+ * 按当前语言解析声明方显示名（纯函数，可在宿主与 UI 共享）。
+ *
+ * 回退顺序：精确匹配（大小写不敏感）→ 主语言前缀匹配（`zh-CN` ↔ `zh`）→ `en` → `zh` → 首个键值。
+ */
+export declare function resolveAreaLabel(label: PluginDataAreaLabel | undefined, locale?: string): string | undefined;
+/**
+ * 归一化声明方的稳定身份：小写字母/数字开头，其余只允许小写字母、数字、`.`、`_`、`-`，
+ * 总长 1–40。
+ *
+ * 形状非法返回 null（调用方据此丢弃**整条区域**：身份是勾选状态的锚，静默改名会让用户
+ * 的勾选悄悄漂到另一块数据上）。
+ */
+export declare function normalizeAreaId(value: unknown): string | null;
+/**
+ * 收集 `include` / `exclude`：合法项归一化后保留，非法项进 warnings 点名。
+ *
+ * 为什么逐项判而不是一次 `map(...).filter(...)`：`filter` 会让 `exclude: ["cache/"]` 这条规则
+ * 整个消失，且没有任何可见痕迹 —— 作者以为排掉了缓存，包里照样有（静默失效比报错更贵）。
+ */
+/** 协议 §5.5 明确不支持的 glob 元字符（`?`、`[...]`、`{a,b}`、以 `!` 开头的取反）。 */
+export declare function hasUnsupportedGlobSyntax(pattern: string): boolean;
+/**
+ * `include` 白名单判定（与 `exclude` 共用 `matchesAreaPatterns` 同一套匹配语义；空清单 = 全部命中）。
+ *
+ * 注意：区域自身（`rel === ''`）对非空 `include` 返回 false（文件/目录自身不是子路径）。
+ */
+export declare function isWithinAnyPrefix(rel: string, prefixes: readonly string[]): boolean;
+/**
+ * 解析一个已安装插件 package.json 里的自述声明（dsh.dataDirs），**逐区域**判定。
+ *
+ * 契约（对外文档见 docs/contracts/plugin-data-declaration.md）：
+ *   { "dsh": { "dataDirs": [ { "path": ".my-plugin", "role": "config", "env": ["MY_PLUGIN_DIR"] } ] } }
+ *
+ * 与旧 parseDeclaredDataDirs 的差别：单个区域非法只丢该条（进 dropped），合法区域照常保留，
+ * 不再「一条坏声明作废整包」。形状不认识（manifest/dsh/dataDirs 不是对象或数组）仍返回
+ * source: null 且 dropped 为空 —— 那是「没有声明」，不是「声明坏了」。
+ * role 缺省 config（只认 assets/cache）；`include`/`exclude` 里的非法路径、`env` 里的非字符串
+ * 逐项进 `warnings`（区域照常保留，不再静默过滤 —— 作者写了 `exclude: ["cache/"]` 必须能看见它没生效）。
+ * 新字段（都可不写）：`id`（稳定身份，形状非法或同源重复 → 整条丢弃）、`backup`（take/skip，
+ * 与 role 正交）、`include`（只收这些子路径）、`required`
+ * （没有就在导出时告警）。
+ * path 以 dshHome 保留前缀 `@$` 开头的区域整条丢弃（reason: 'reserved-prefix'），不剥前缀猜根。
+ */
+export declare function parseDeclaredAreas(packageName: string, manifest: unknown, options?: {
+    readonly unlimitedWarnings?: boolean;
+}): ParsedDeclaredAreas;
+/**
+ * 旧契约薄包装：形状不认识或**任一区域非法** → 整条 null（parseDeclaredDataDirs 的历史语义）。
+ *
+ * 收集侧已改用 scanDeclaredDataSources 的逐区域口径，本函数现在只有测试在用（钉住历史
+ * 语义），新代码应改用 parseDeclaredAreas 拿到逐区域明细。这里只做转调，不复制解析逻辑，
+ * 避免两套语义分叉。
+ */
+export declare function parseDeclaredDataDirs(packageName: string, manifest: unknown): PluginDataSource | null;
